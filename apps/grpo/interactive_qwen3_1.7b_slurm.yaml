@@ -1,0 +1,148 @@
+# Approach 3: Interactive Compute Node as Coordinator + launcher: slurm
+#
+# Coordinator (interactive node) runs locally: trainer, reward_actor, dataset, etc.
+# Generator is dispatched to a separate worker node via sbatch.
+#
+# Usage:
+#   ./interactive_slurm_coordinator.sh 1        # request 1 GPU (TP=1 trainer)
+#   python -m apps.grpo.main --config apps/grpo/interactive_qwen3_1.7b_slurm.yaml
+
+group_size: 4
+local_batch_size: 4
+max_req_tokens: 512
+max_res_tokens: 1024
+model: "Qwen/Qwen3-1.7B"
+off_by_n: 0
+compile: false
+
+rollout_threads: 1
+training_threads: 1
+
+# ── Provisioner: coordinator submits sbatch for remote worker nodes ────────────
+provisioner:
+  launcher: slurm
+  job_name: grpo-qwen3-1.7b-slurm-test
+  gpus_per_node: 8        # Used by GpuManager to track devices per node
+  slurm_args:
+    account: coreai_dlalgo_nemorl
+    partition: batch_short
+    time: "01:00:00"
+    gres: "gpu:8"
+    container-image: /lustre/fs1/portfolios/coreai/users/zhiyul/containers/torchforge_grpo_v1.0_flash.sqsh
+    container-mounts: /lustre:/lustre
+
+# ── Observability ─────────────────────────────────────────────────────────────
+metric_logging:
+  wandb:
+    entity: nvidia
+    project: torchforge-dev-zhiyul
+    group: grpo_interactive_zhiyul
+    name: qwen3_1.7b_slurm_approach3
+    logging_mode: global_reduce
+    mode: online
+  console:
+    logging_mode: global_reduce
+
+# ── Dataset ───────────────────────────────────────────────────────────────────
+dataset:
+  path: "openai/gsm8k"
+  revision: "main"
+  data_split: "train"
+  streaming: true
+  model: ${model}
+  prompt_file: "apps/grpo/prompts/cot.txt"
+  system_prompt_file: null
+
+# ── Generator (remote, 1 GPU on worker node via sbatch) ───────────────────────
+generator:
+  engine_args:
+    model: ${model}
+    tensor_parallel_size: 1
+    pipeline_parallel_size: 1
+    enforce_eager: true
+    max_model_len: 2048
+    gpu_memory_utilization: 0.85
+  sampling_params:
+    n: ${group_size}
+    max_tokens: ${max_res_tokens}
+    temperature: 1.0
+    top_p: 1.0
+    logprobs: 1
+
+# ── Trainer (local on coordinator node, 1 GPU) ────────────────────────────────
+trainer:
+  model:
+    name: qwen3
+    flavor: 1.7B
+    hf_assets_path: hf://${model}
+  optimizer:
+    name: AdamW
+    lr: 1e-5
+    eps: 1e-8
+  lr_scheduler:
+    warmup_steps: 1
+  training:
+    local_batch_size: ${local_batch_size}
+    seq_len: ${sum:${max_req_tokens},${max_res_tokens}}
+    max_norm: 1.0
+    steps: 3               # 3 steps — just enough to verify end-to-end
+    dtype: bfloat16
+    gc_freq: 1
+  compile:
+    enable: false
+  parallelism:
+    data_parallel_replicate_degree: 1
+    data_parallel_shard_degree: 1
+    tensor_parallel_degree: 1
+    pipeline_parallel_degree: 1
+    context_parallel_degree: 1
+    expert_parallel_degree: 1
+    disable_loss_parallel: true
+  checkpoint:
+    enable: false
+  activation_checkpoint:
+    mode: selective
+    selective_ac_option: op
+
+# ── Replay buffer ─────────────────────────────────────────────────────────────
+replay_buffer:
+  batch_size: ${local_batch_size}
+  max_policy_age: ${off_by_n}
+  dp_size: 1
+
+# ── Resource layout ───────────────────────────────────────────────────────────
+# generator: hosts=1 → dispatched to a remote worker node via sbatch
+services:
+  generator:
+    procs: 1               # matches tensor_parallel_size: 1
+    num_replicas: 1
+    hosts: 1               # ← remote: sbatch allocates 1 worker node for this
+    with_gpus: true
+    mesh_name: generator
+  trainer:
+    procs: 1               # matches tensor_parallel_degree: 1
+    with_gpus: true
+    mesh_name: trainer
+  reward_actor:
+    procs: 1
+    num_replicas: 1
+    with_gpus: false       # CPU-only, runs locally on coordinator
+    mesh_name: reward_actor
+
+actors:
+  dataset:
+    procs: 1
+    with_gpus: false
+    mesh_name: dataset
+  trainer:
+    procs: 1               # matches tensor_parallel_degree: 1
+    with_gpus: true
+    mesh_name: trainer
+  replay_buffer:
+    procs: 1
+    with_gpus: false
+    mesh_name: replay_buffer
+  compute_advantages:
+    procs: 1
+    with_gpus: false
+    mesh_name: compute_advantages

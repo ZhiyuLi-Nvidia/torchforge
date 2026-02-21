@@ -7,8 +7,55 @@
 import re
 
 
+def _extract_last_boxed(response: str) -> str | None:
+    """Extract content of the last \\boxed{...} in response (handles nested braces).
+
+    Matches NeMo-RL / dapo_math_verifier behavior for cot.txt-style prompts
+    that ask for answers inside \\boxed{}.
+    """
+    idx = response.rfind("\\boxed{")
+    if idx < 0:
+        return None
+    start = idx + len("\\boxed{")
+    depth = 1
+    i = start
+    while i < len(response) and depth > 0:
+        if response[i] == "{":
+            depth += 1
+        elif response[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return response[start:i].strip()
+        i += 1
+    return None
+
+
+def _strip_all_boxed(text: str) -> str:
+    """Remove all \\boxed{...} segments (handles nested braces). Used for partial-credit check."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i : i + 7] == "\\boxed{":
+            depth = 1
+            i += 7
+            while i < len(text) and depth > 0:
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                i += 1
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 class MathReward:
-    """Reward class for evaluating math correctness."""
+    """Reward class for evaluating math correctness.
+
+    Supports both NeMo-style \\boxed{...} (e.g. with cot.txt prompt) and
+    legacy <answer>...</answer> extraction.
+    """
 
     def __init__(self, tolerance: float = 1e-6, partial_credit: float = 0.1):
         self.tolerance = tolerance
@@ -20,31 +67,40 @@ class MathReward:
         if target_number is None:
             return 0.0
 
-        # Look for answer in <answer></answer> tags
-        answer_match = re.search(r"<answer>(.*?)</answer>", response, re.DOTALL)
+        # 1) NeMo-style: look for \\boxed{...} (e.g. when using cot.txt prompt)
+        boxed_content = _extract_last_boxed(response)
+        if boxed_content is not None:
+            model_answer = self._to_float(boxed_content)
+            if (
+                model_answer is not None
+                and abs(target_number - model_answer) < self.tolerance
+            ):
+                return 1.0
 
+        # 2) Legacy: look for <answer></answer> tags
+        answer_match = re.search(r"<answer>(.*?)</answer>", response, re.DOTALL)
         if answer_match:
             model_answer = self._to_float(answer_match.group(1).strip())
             if (
                 model_answer is not None
                 and abs(target_number - model_answer) < self.tolerance
             ):
-                return 1.0  # Correct answer
+                return 1.0
 
-        # Check for partial credit: target number appears elsewhere in response
-        response_without_answer_tags = re.sub(
+        # 3) Partial credit: target number appears elsewhere (ignore tagged/boxed blocks)
+        response_no_tagged = re.sub(
             r"<answer>.*?</answer>", "", response, flags=re.DOTALL
         )
-        # Convert to int if it's a whole number to avoid "117.0" vs "117" mismatch
+        response_no_tagged = _strip_all_boxed(response_no_tagged)
         target_str = (
             str(int(target_number))
             if target_number.is_integer()
             else str(target_number)
         )
-        if target_str in response_without_answer_tags:
+        if target_str in response_no_tagged:
             return self.partial_credit
 
-        return 0.0  # No match
+        return 0.0
 
     def _to_float(self, text: str) -> float | None:
         """Convert text to float, return None if invalid."""

@@ -14,7 +14,7 @@ import uuid
 
 import torch
 from forge.controller.launcher import BaseLauncher, get_launcher
-from forge.env import all_env_vars, FORGE_DISABLE_METRICS
+from forge.env import all_env_vars, FORGE_DISABLE_METRICS, MONARCH_MESSAGE_DELIVERY_TIMEOUT
 from forge.types import ProcessConfig, ProvisionerConfig
 from monarch._src.actor.actor_mesh import ActorMesh
 from monarch.actor import (
@@ -25,6 +25,7 @@ from monarch.actor import (
     shutdown_context,
     this_host,
 )
+from monarch.config import configure as _monarch_configure
 from monarch.utils import setup_env_for_distributed
 
 logger = logging.getLogger(__name__)
@@ -272,11 +273,15 @@ class Provisioner:
         # _job_state contains all the HostMeshes that were allocated as attributes, accessible by their name
         try:
             host_mesh = getattr(self._job_state, name)
-        except AttributeError as e:
-            raise RuntimeError(
-                f"Mesh '{name}' was not pre-allocated. "
-                "Make sure the mesh is defined in the launcher config."
-            ) from e
+        except AttributeError:
+            # Mesh not pre-allocated remotely; fall back to local host.
+            # This handles local actors (e.g. trainer) that have a mesh_name
+            # in config but no 'hosts' field, so they were never added to the
+            # remote mesh pool.
+            logger.debug(
+                f"Mesh '{name}' not found in pre-allocated meshes; falling back to this_host()."
+            )
+            return this_host()
 
         return host_mesh
 
@@ -330,15 +335,26 @@ class Provisioner:
                     host_mesh = await self.get_host_mesh(
                         name=mesh_name,
                     )
+
+                # Check if this host_mesh already has a GPU manager (e.g., from allocate_gpu_ids)
+                host_id = getattr(host_mesh, "_host_id", None)
+                if host_id is not None:
+                    # Reuse existing GPU manager
+                    gpu_manager = self._host_gpu_map[host_id]
+                else:
+                    # Create new host_id and GPU manager
                     host_id = uuid.uuid1()
-                    # Get the GPU count from the remote host
-                    remote_gpu_count = await get_host_gpus(host_mesh)
+                    # Get GPU count from launcher config if using Slurm, else query remote host
+                    if self.launcher and hasattr(self.launcher, 'cfg') and hasattr(self.launcher.cfg, 'gpus_per_node'):
+                        # Use Slurm-allocated GPU count from config
+                        remote_gpu_count = self.launcher.cfg.gpus_per_node
+                        logger.info(f"[get_proc_mesh] Using GPU count from Slurm config: {remote_gpu_count}")
+                    else:
+                        # Query actual GPU count from remote host
+                        remote_gpu_count = await get_host_gpus(host_mesh)
                     gpu_manager = GpuManager(max_device_count=remote_gpu_count)
                     self._host_gpu_map[host_id] = gpu_manager
                     host_mesh._host_id = host_id
-                else:
-                    host_id = host_mesh._host_id
-                    gpu_manager = self._host_gpu_map[host_id]
             else:
                 # fallback to local
                 host_mesh = this_host()
@@ -428,7 +444,30 @@ class Provisioner:
             RuntimeError: If not enough GPUs available
         """
         async with self._lock:
-            host_id = getattr(host_mesh, "_host_id", None) or self._this_host_id
+            host_id = getattr(host_mesh, "_host_id", None)
+
+            # If host_mesh doesn't have a _host_id yet, initialize it
+            if host_id is None:
+                # Check if this is a remote mesh (not local)
+                if host_mesh != this_host():
+                    # Create new host_id and GPU manager for remote mesh
+                    host_id = uuid.uuid1()
+
+                    # Get GPU count from Slurm config if available, else query remote host
+                    if self.launcher and hasattr(self.launcher, 'cfg') and hasattr(self.launcher.cfg, 'gpus_per_node'):
+                        remote_gpu_count = self.launcher.cfg.gpus_per_node
+                        logger.info(f"[allocate_gpu_ids] Using GPU count from Slurm config: {remote_gpu_count}")
+                    else:
+                        remote_gpu_count = await get_host_gpus(host_mesh)
+                        logger.info(f"[allocate_gpu_ids] Queried GPU count from remote host: {remote_gpu_count}")
+
+                    gpu_manager = GpuManager(max_device_count=remote_gpu_count)
+                    self._host_gpu_map[host_id] = gpu_manager
+                    host_mesh._host_id = host_id
+                else:
+                    # Use local host's GPU manager
+                    host_id = self._this_host_id
+
             gpu_manager = self._host_gpu_map.get(host_id)
 
             if gpu_manager is None:
@@ -525,6 +564,13 @@ _provisioner: Provisioner | None = None
 async def init_provisioner(cfg: ProvisionerConfig | None = None):
     global _provisioner
     if not _provisioner:
+        timeout_secs = MONARCH_MESSAGE_DELIVERY_TIMEOUT.get_value()
+        timeout_str = f"{timeout_secs}s"
+        _monarch_configure(
+            message_delivery_timeout=timeout_str,
+            host_spawn_ready_timeout=timeout_str,
+            mesh_proc_spawn_max_idle=timeout_str,
+        )
         _provisioner = Provisioner(cfg)
         await _provisioner.initialize()
     return _provisioner

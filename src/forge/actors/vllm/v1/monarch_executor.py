@@ -369,15 +369,16 @@ class MonarchExecutor(Executor):
                 "is not supported by MonarchExecutor yet. "
             )
 
+        replica_suffix = os.environ.get("VLLM_MONARCH_REPLICA_SUFFIX", "")
         logger.info(
             f"[MonarchExecutor] Creating ProcMesh with {gpus_per_host} procs per host "
             f"(world_size={world_size}, num_hosts={num_hosts})..."
         )
         self.proc_mesh = self.host_mesh.spawn_procs(
-            per_host={"procs": gpus_per_host}, name="vllm_workers"
+            per_host={"procs": gpus_per_host}, name=f"vllm_workers{replica_suffix}"
         )
         self.workers = self.proc_mesh.spawn(
-            "vllm_workers", self.worker_class, self.vllm_config
+            f"vllm_workers{replica_suffix}", self.worker_class, self.vllm_config
         )
 
         # Build worker configs and initialize

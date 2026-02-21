@@ -1,0 +1,190 @@
+# GRPO (true KL-regularized) with 5 worker nodes:
+#
+# Node layout (6 nodes total):
+#   Coordinator  : 1 interactive node — CPU-only, pure orchestration
+#   Trainer      : 2 worker nodes × 8 GPUs = 16 GPUs  (TP=4, FSDP-shard=4)
+#   Generator    : 2 worker nodes × 4 GPUs = 2 replicas (TP=4 each)
+#   Ref model    : 1 worker node  × 4 GPUs (TP=4, frozen, inference-only)
+#
+# Usage:
+#   ./interactive_slurm_coordinator.sh 0   # 0 = CPU-only coordinator
+#   python -m apps.grpo.main --config apps/grpo/qwen3_1.7b_4node_slurm.yaml
+
+group_size: 4
+local_batch_size: 1       # per DP rank; global batch = local_batch_size × dp_shard = 4
+max_req_tokens: 512
+max_res_tokens: 1024
+model: "Qwen/Qwen3-1.7B"
+off_by_n: 0
+compile: false
+
+rollout_threads: 2        # = services.generator.num_replicas
+training_threads: 1
+
+# ── Loss ──────────────────────────────────────────────────────────────────────
+loss:
+  name: grpo
+  beta: 0.04              # KL penalty weight against reference model
+
+# ── Provisioner ───────────────────────────────────────────────────────────────
+provisioner:
+  launcher: slurm
+  job_name: grpo-qwen3-1.7b-4node
+  gpus_per_node: 8
+  slurm_args:
+    account: coreai_dlalgo_nemorl
+    partition: batch_short
+    time: "01:00:00"
+    gres: "gpu:8"
+    container-image: /lustre/fs1/portfolios/coreai/users/zhiyul/containers/torchforge_grpo_v1.0_flash.sqsh
+    container-mounts: /lustre:/lustre
+
+# ── Observability ─────────────────────────────────────────────────────────────
+metric_logging:
+  wandb:
+    entity: nvidia
+    project: torchforge-dev-zhiyul
+    group: grpo_interactive_zhiyul
+    name: qwen3_1.7b_4node_slurm
+    logging_mode: global_reduce
+    mode: online
+  console:
+    logging_mode: global_reduce
+
+# ── Dataset ───────────────────────────────────────────────────────────────────
+dataset:
+  path: "openai/gsm8k"
+  revision: "main"
+  data_split: "train"
+  streaming: true
+  model: ${model}
+  prompt_file: "apps/grpo/prompts/cot.txt"
+  system_prompt_file: null
+
+# ── Generator (2 replicas, each TP=4 on its own worker node) ──────────────────
+generator:
+  engine_args:
+    model: ${model}
+    tensor_parallel_size: 4   # must match services.generator.procs
+    pipeline_parallel_size: 1
+    enforce_eager: true
+    max_model_len: 2048
+    gpu_memory_utilization: 0.85
+  sampling_params:
+    n: ${group_size}
+    max_tokens: ${max_res_tokens}
+    temperature: 1.0
+    top_p: 1.0
+    logprobs: 1
+
+# ── Trainer (16 GPUs across 2 nodes, TP=4 × FSDP-shard=4) ────────────────────
+trainer:
+  model:
+    name: qwen3
+    flavor: 1.7B
+    hf_assets_path: hf://${model}
+  optimizer:
+    name: AdamW
+    lr: 1e-5
+    eps: 1e-8
+  lr_scheduler:
+    warmup_steps: 1
+  training:
+    local_batch_size: ${local_batch_size}
+    seq_len: ${sum:${max_req_tokens},${max_res_tokens}}
+    max_norm: 1.0
+    steps: 1000
+    dtype: bfloat16
+    gc_freq: 1
+  compile:
+    enable: false
+  parallelism:
+    data_parallel_replicate_degree: 1
+    data_parallel_shard_degree: 4   # FSDP across 4 ranks
+    tensor_parallel_degree: 4       # TP across 4 ranks
+    pipeline_parallel_degree: 1     # dp_shard × tp = 4×4 = 16 total = procs×hosts = 8×2 ✓
+    context_parallel_degree: 1
+    expert_parallel_degree: 1
+    disable_loss_parallel: true
+  checkpoint:
+    enable: false
+  activation_checkpoint:
+    mode: selective
+    selective_ac_option: op
+
+# ── Reference model (TP=4, frozen, 1 worker node) ─────────────────────────────
+ref_model:
+  model:
+    name: qwen3
+    flavor: 1.7B
+    hf_assets_path: hf://${model}
+  training:
+    seq_len: ${trainer.training.seq_len}
+    dtype: bfloat16
+    gc_freq: 1
+  compile:
+    enable: false
+  parallelism:
+    data_parallel_replicate_degree: 1
+    data_parallel_shard_degree: 1   # no FSDP needed for inference
+    tensor_parallel_degree: 4       # must match services.ref_model.procs
+    pipeline_parallel_degree: 1
+    context_parallel_degree: 1
+    expert_parallel_degree: 1
+    disable_loss_parallel: true
+  checkpoint:
+    enable: false
+    initial_load_path: hf://${model}
+    initial_load_in_hf: true
+
+# ── Replay buffer ─────────────────────────────────────────────────────────────
+replay_buffer:
+  batch_size: ${local_batch_size}
+  max_policy_age: ${off_by_n}
+  dp_size: ${trainer.parallelism.data_parallel_shard_degree}   # = 4
+
+# ── Resource layout ───────────────────────────────────────────────────────────
+#
+#  services.generator : hosts=1, num_replicas=2  → 2 sbatch worker nodes
+#  services.ref_model : hosts=1, num_replicas=1  → 1 sbatch worker node
+#  actors.trainer     : hosts=2                  → 2 sbatch worker nodes
+#  everything else    : no hosts                 → runs on coordinator (CPU)
+#                                                   total worker nodes: 5
+#
+services:
+  generator:
+    procs: 4              # = tensor_parallel_size: 4  (per-host process count)
+    num_replicas: 2       # 2 independent vLLM replicas
+    hosts: 1              # 1 worker node per replica  → 2 nodes total
+    with_gpus: true
+    mesh_name: generator
+  ref_model:
+    procs: 4              # = tensor_parallel_degree: 4
+    num_replicas: 1
+    hosts: 1              # 1 worker node
+    with_gpus: true
+    mesh_name: ref_model
+  reward_actor:
+    procs: 1
+    num_replicas: 1
+    with_gpus: false      # CPU-only, runs on coordinator
+    mesh_name: reward_actor
+
+actors:
+  dataset:
+    procs: 1
+    with_gpus: false
+    mesh_name: dataset
+  trainer:
+    procs: 8              # per-host: tp × dp_shard / hosts = 4×4/2 = 8
+    hosts: 2              # 2 remote worker nodes for trainer
+    with_gpus: true
+    mesh_name: trainer
+  replay_buffer:
+    procs: 1
+    with_gpus: false
+    mesh_name: replay_buffer
+  compute_advantages:
+    procs: 1
+    with_gpus: false
+    mesh_name: compute_advantages

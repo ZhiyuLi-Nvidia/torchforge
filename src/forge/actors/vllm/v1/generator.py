@@ -112,12 +112,17 @@ class Generator(ForgeActor):
         engine_args = kwargs.get("engine_args", {})
         if isinstance(engine_args, Mapping):
             engine_args = EngineArgs(**engine_args)
-        vllm_config = engine_args.create_engine_config(UsageContext.LLM_CLASS)
 
-        num_gpus = vllm_config.parallel_config.world_size
+        # Get num_gpus from engine_args directly to avoid GPU validation on coordinator
+        # Config validation will happen on worker nodes where GPUs are actually available
+        num_gpus = (engine_args.tensor_parallel_size or 1) * (engine_args.pipeline_parallel_size or 1)
+
+        # Note: We skip create_engine_config here to avoid GPU validation on coordinator
+        # The actual config will be created on worker nodes by MonarchExecutor
         num_hosts = cls.hosts if cls.hosts else None
         gpus_per_host = num_gpus // (num_hosts or 1)
         mesh_name = cls.mesh_name or "generator"
+        replica_suffix = f"_{cls._replica_idx_in_host}" if getattr(cls, "_replica_idx_in_host", None) is not None else ""
 
         # Step 1: Get host mesh directly (no bootstrap procs)
         provisioner = await _get_provisioner()
@@ -136,9 +141,8 @@ class Generator(ForgeActor):
         # Step 1a: Mount wsfuse on all hosts for local model paths
         # This must happen before any actors are spawned that might access the path
         if num_hosts and provisioner.launcher:
-            # Spawn temporary procs on all hosts just for mounting
             mount_procs = host_mesh.spawn_procs(
-                per_host={"procs": 1}, name="mount_setup"
+                per_host={"procs": 1}, name=f"mount_setup{replica_suffix}"
             )
             await provisioner.launcher.remote_setup(mount_procs)
             logger.info("Completed remote_setup (mounted wsfuse on all hosts)")
@@ -161,22 +165,24 @@ class Generator(ForgeActor):
             head_host = host_mesh
 
         generator_proc = head_host.spawn_procs(
-            per_host={"procs": 1}, name="generator_proc"
+            per_host={"procs": 1}, name=f"generator_proc{replica_suffix}"
         )
-        logger.info("[Generator.launch] Spawned generator_proc on head host")
+        logger.info(f"[Generator.launch] Spawned generator_proc{replica_suffix} on head host")
 
         # Register LocalFetcherActor for generator_proc to enable metrics collection
         if not FORGE_DISABLE_METRICS.get_value():
-            await get_or_create_metric_logger(generator_proc, process_name=mesh_name)
+            await get_or_create_metric_logger(generator_proc, process_name=f"{mesh_name}{replica_suffix}")
 
         # Import WorkerRegistry here to avoid circular import with monarch_executor
         from forge.actors.vllm.v1.monarch_executor import WorkerRegistry
 
         # Spawn WorkerRegistry on CPU proc (same as Generator)
-        worker_registry = generator_proc.spawn("worker_registry", WorkerRegistry)
-        logger.info("[Generator.launch] Spawned WorkerRegistry on generator_proc")
+        worker_registry = generator_proc.spawn(f"worker_registry{replica_suffix}", WorkerRegistry)
+        logger.info(f"[Generator.launch] Spawned WorkerRegistry{replica_suffix} on generator_proc")
 
         actor_name = kwargs.pop("name", cls.__name__)
+        if replica_suffix:
+            actor_name = f"{actor_name}{replica_suffix}"
         generator = generator_proc.spawn(
             actor_name,
             cls,
@@ -212,6 +218,11 @@ class Generator(ForgeActor):
 
         # Set env var for MonarchExecutor subprocess (EngineCore)
         os.environ["VLLM_MONARCH_GPU_IDS"] = ",".join(gpu_ids)
+        replica_idx = getattr(self.__class__, "_replica_idx_in_host", None)
+        if replica_idx is not None:
+            os.environ["VLLM_MONARCH_REPLICA_SUFFIX"] = f"_{replica_idx}"
+        else:
+            os.environ.pop("VLLM_MONARCH_REPLICA_SUFFIX", None)
 
         # Serialize host_mesh reference
         serialized_host_mesh = base64.b64encode(cloudpickle.dumps(host_mesh)).decode(
@@ -225,12 +236,9 @@ class Generator(ForgeActor):
         ).decode("utf-8")
         os.environ["VLLM_MONARCH_WORKER_REGISTRY"] = serialized_registry
 
-        # Serialize TorchStore Controller reference for workers to access torchstore
-        torchstore_controller = await get_torchstore_controller()
-        serialized_controller = base64.b64encode(
-            cloudpickle.dumps(torchstore_controller)
-        ).decode("utf-8")
-        os.environ["VLLM_TORCHSTORE_CONTROLLER"] = serialized_controller
+        # Note: TorchStore Controller is NOT set here because ts.initialize() has not yet
+        # been called at this point (it runs after asyncio.gather in main.py).
+        # Instead, connect_torchstore() must be called after ts.initialize().
 
         # Force 'spawn' multiprocessing method for Monarch actors.
         # This follows vLLM's Ray integration pattern.
@@ -275,6 +283,21 @@ class Generator(ForgeActor):
 
         if self.prefetch_weights_to_shm:
             self._spawn_fetchers()
+
+    @endpoint
+    async def connect_torchstore(self):
+        """Pass the TorchStore Controller to GPU workers after ts.initialize() has run.
+
+        Must be called after ts.initialize() in main.py, since get_torchstore_controller()
+        requires torchstore to be fully initialized first.
+        """
+        torchstore_controller = await get_torchstore_controller()
+        serialized_controller = base64.b64encode(
+            cloudpickle.dumps(torchstore_controller)
+        ).decode("utf-8")
+        os.environ["VLLM_TORCHSTORE_CONTROLLER"] = serialized_controller
+        await self.workers.set_torchstore_controller.call(torchstore_controller)
+        logger.info("[Generator] TorchStore controller connected to workers")
 
     def _spawn_fetchers(self):
         """Spawn weight fetchers that prefetch weights from torchstore to shared memory.

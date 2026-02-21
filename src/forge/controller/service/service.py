@@ -626,12 +626,14 @@ class ServiceActor(Actor):
         logger.debug(f"Starting service up with {self._cfg.num_replicas} replicas.")
         replicas = []
         num_replicas = self._cfg.num_replicas
+        replicas_per_host = getattr(self._cfg, "replicas_per_host", 1) or 1
         for i in range(num_replicas):
             replica = Replica(
                 idx=len(self._replicas) + i,
                 proc_config=self._cfg.to_process_config(),
                 max_concurrent_requests=self._cfg.replica_max_concurrent_requests,
                 return_first_rank_result=self._cfg.return_first_rank_result,
+                replicas_per_host=replicas_per_host,
                 actor_def=self._actor_def,
                 actor_kwargs=self._actor_kwargs,
             )

@@ -38,6 +38,7 @@ class Observation:
 class Launcher(Enum):
     MAST = "mast"
     SLURM = "slurm"
+    SLURM_ENV = "slurm_env"  # Use current SLURM allocation (no sbatch); run inside container/job
 
 
 @dataclass

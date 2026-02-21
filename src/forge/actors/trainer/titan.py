@@ -24,6 +24,7 @@ from forge.types import TrainBatch
 from monarch.actor import endpoint
 from torch import Tensor
 from torch.distributed.checkpoint._nested_dict import flatten_state_dict
+from torch.distributed.checkpoint.state_dict import get_model_state_dict
 from torchtitan.config.job_config import (
     ActivationCheckpoint,
     Checkpoint,
@@ -311,22 +312,66 @@ class TitanTrainer(ForgeActor):
         self.engine.checkpointer.load(step=self.step)
         return f"{self.checkpoint.folder}/step-{self.step}"
 
+    @staticmethod
+    def _titan_key_to_hf(key: str) -> str:
+        """Convert a torchtitan state-dict key to HuggingFace format."""
+        import re
+
+        replacements = [
+            ("tok_embeddings.", "model.embed_tokens."),
+            ("norm.", "model.norm."),
+            ("output.", "lm_head."),
+        ]
+        layer_replacements = [
+            ("attention.wq.", "self_attn.q_proj."),
+            ("attention.wk.", "self_attn.k_proj."),
+            ("attention.wv.", "self_attn.v_proj."),
+            ("attention.wo.", "self_attn.o_proj."),
+            ("feed_forward.w1.", "mlp.gate_proj."),
+            ("feed_forward.w2.", "mlp.down_proj."),
+            ("feed_forward.w3.", "mlp.up_proj."),
+            ("attention_norm.", "input_layernorm."),
+            ("ffn_norm.", "post_attention_layernorm."),
+        ]
+
+        for old, new in replacements:
+            if key.startswith(old):
+                return new + key[len(old):]
+
+        m = re.match(r"layers\.(\d+)\.(.*)", key)
+        if m:
+            layer_num, rest = m.group(1), m.group(2)
+            for old, new in layer_replacements:
+                if rest.startswith(old):
+                    return f"model.layers.{layer_num}.{new}{rest[len(old):]}"
+            return f"model.layers.{layer_num}.{rest}"
+
+        return key
+
     @endpoint
     async def push_weights(self, policy_version: int) -> None:
         """Push weights to torchstore in HF format."""
         logger.info(f"Pushing weights for policy version {policy_version}")
 
         start_time = time.perf_counter()
-        if "model" not in self.engine.checkpointer.states:
-            raise RuntimeError("Model state not found in checkpointer state")
-
-        sd = self.engine.checkpointer.states["model"].state_dict()
+        # Gather full (unsharded) state dict directly from model_parts.
+        # This uses PyTorch's get_model_state_dict which handles FSDP/TP properly,
+        # avoiding reliance on checkpointer.states which is not available in all
+        # torchtitan versions.
+        sd = {}
+        for model in self.engine.model_parts:
+            sd.update(get_model_state_dict(model))
         flattened_state_dict, _ = flatten_state_dict(sd)
-        if self.engine.checkpointer.sd_adapter is None:
-            raise RuntimeError(
-                "Trying to save checkpoint in HF safetensors format, but sd_adapter is not provided."
-            )
-        hf_state_dict = self.engine.checkpointer.sd_adapter.to_hf(flattened_state_dict)
+
+        sd_adapter = getattr(self.engine.checkpointer, "sd_adapter", None)
+        if sd_adapter is not None:
+            hf_state_dict = sd_adapter.to_hf(flattened_state_dict)
+        else:
+            hf_state_dict = {
+                self._titan_key_to_hf(k): v
+                for k, v in flattened_state_dict.items()
+            }
+
         for name, param in hf_state_dict.items():
             key = get_param_key(policy_version, name)
             await ts.put(key, param)

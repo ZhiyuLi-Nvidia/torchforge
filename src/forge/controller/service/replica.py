@@ -133,6 +133,7 @@ class Replica:
     # Metrics tracking
     metrics: ReplicaMetrics = field(default_factory=ReplicaMetrics)
 
+    replicas_per_host: int = 1
     _base_mesh_name: str | None = field(default=None, init=False)
     _mesh_name_initialized: bool = field(default=False, init=False)
 
@@ -163,12 +164,17 @@ class Replica:
             logger.debug(f"Launching actor for replica {self.idx}")
 
             # If a Mesh name was specified, incorporate this info.
-            # Use the stored base name to avoid appending _idx multiple times during recovery
+            # Use the stored base name to avoid appending _idx multiple times during recovery.
+            # When replicas_per_host > 1, multiple replicas share the same node mesh.
             if self._base_mesh_name and not self._mesh_name_initialized:
-                mesh_name_with_replica = f"{self._base_mesh_name}_{self.idx}"
-                self.proc_config.mesh_name = mesh_name_with_replica
+                node_idx = self.idx // self.replicas_per_host
+                mesh_name_for_node = f"{self._base_mesh_name}_{node_idx}"
+                self.proc_config.mesh_name = mesh_name_for_node
                 if hasattr(self.actor_def, "mesh_name"):
-                    self.actor_def.mesh_name = mesh_name_with_replica
+                    self.actor_def.mesh_name = mesh_name_for_node
+                # Tell the actor its within-node replica index for unique naming
+                if self.replicas_per_host > 1:
+                    self.actor_def._replica_idx_in_host = self.idx % self.replicas_per_host
                 self._mesh_name_initialized = True
 
             self.actor = await self.actor_def.launch(

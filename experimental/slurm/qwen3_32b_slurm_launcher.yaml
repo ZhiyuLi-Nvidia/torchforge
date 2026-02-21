@@ -1,0 +1,196 @@
+# Grouped Relative Policy Optimization (GRPO) - Qwen3-32B, 4n8g (4 nodes x 8 GPUs)
+# This config uses launcher: slurm (not slurm_env)
+#
+# Usage: Run coordinator on compute node, it submits worker jobs
+#   ./run_coordinator_on_compute_node.sh
+#
+# Multi-node: this config needs 4 nodes for workers (generator 4×1; trainer/ref on coordinator node)
+# The coordinator runs on a separate node and submits jobs for workers
+
+# Global configuration
+# NeMo equivalences:
+#   num_generations_per_prompt: 32  → group_size
+#   train_micro_batch_size: 1      → local_batch_size
+#   train_global_batch_size: 512   → global_batch_size
+#   num_prompts_per_step: 64       → global_batch_size / group_size = 512 / 32 = 16 per optimizer step
+#                                    (NeMo does 4 optimizer steps per collection of 64×32=2048 episodes)
+#   max_total_sequence_length: 4096 → max_req_tokens + max_res_tokens
+group_size: 32
+local_batch_size: 1
+global_batch_size: 512
+max_req_tokens: 2048
+max_res_tokens: 2048
+model: "Qwen/Qwen3-32B"
+off_by_n: 0
+compile: true
+
+# Provisioner: launcher: slurm
+# Coordinator (running on compute node) will submit SEPARATE jobs for workers
+provisioner:
+  launcher: slurm  # ← Uses sbatch to submit worker jobs
+  job_name: grpo-qwen3-32b-workers
+  gpus_per_node: 8
+  slurm_args:
+    account: coreai_dlalgo_nemorl
+    partition: batch_short
+    time: 02:00:00  # 2 hours (batch_short limit)
+    mem: "0"  # Request all available host RAM (2 vLLM replicas per node need ~128GB+)
+    gres: "gpu:8"  # Ensure each task gets all 8 GPUs
+    container-image: /lustre/fs1/portfolios/coreai/users/zhiyul/containers/torchforge_grpo_v1.0_flash.sqsh
+    container-mounts: /lustre:/lustre
+
+
+# Loss: GRPO uses ref_model logprobs for KL penalty
+loss:
+  name: grpo
+  beta: 0.1
+
+# Main loop configuration
+rollout_threads: 8  # 4x the number of policy replicas seems to work well
+
+# ── Observability ─────────────────────────────────────────────────────────────
+metric_logging:
+  wandb:
+    entity: nvidia
+    project: torchforge-dev-zhiyul
+    group: grpo_interactive_zhiyul
+    name: qwen3_32b_slurm_approach3
+    logging_mode: global_reduce
+    mode: online
+  console:
+    logging_mode: global_reduce
+
+# ── Dataset ───────────────────────────────────────────────────────────────────
+dataset:
+  path: "openai/gsm8k"
+  revision: "main"
+  data_split: "train"
+  streaming: true
+  model: ${model}
+  prompt_file: "apps/grpo/prompts/cot.txt"
+  system_prompt_file: null
+
+# Generator (4 replicas, 1 node each = 4 nodes)
+generator:
+  engine_args:
+    model: ${model}
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    enforce_eager: ${not:${compile}}
+  sampling_params:
+    n: ${group_size}
+    max_tokens: ${max_res_tokens}
+    temperature: 1.0
+    top_p: 1.0
+    logprobs: 1
+
+# ── Trainer (local on coordinator node, 1 GPU) ────────────────────────────────
+trainer:
+  model:
+    name: qwen3
+    flavor: 32B
+    hf_assets_path: hf://${model}
+  optimizer:
+    name: AdamW
+    lr: 3.0e-7
+    eps: 1e-8
+  lr_scheduler:
+    warmup_steps: 2
+  training:
+    local_batch_size: ${local_batch_size}
+    global_batch_size: ${global_batch_size}
+    seq_len: ${sum:${max_req_tokens},${max_res_tokens}}
+    max_norm: 1.0
+    steps: 20
+    dtype: bfloat16
+    gc_freq: 1
+  compile:
+    enable: ${compile}
+  parallelism:
+    data_parallel_replicate_degree: 1
+    data_parallel_shard_degree: 4
+    tensor_parallel_degree: 2
+    pipeline_parallel_degree: 1
+    context_parallel_degree: 1
+    expert_parallel_degree: 1
+    disable_loss_parallel: true
+  checkpoint:
+    enable: false
+    folder: results/grpo-qwen3-32b-4n8g
+    initial_load_path: hf://${model}
+    initial_load_in_hf: true
+    last_save_in_hf: false
+    interval: 0
+    async_mode: "disabled"
+  activation_checkpoint:
+    mode: full
+
+replay_buffer:
+  batch_size: ${local_batch_size}
+  max_policy_age: ${off_by_n}
+  dp_size: 8
+
+# ── Reference model ────────────────────────────────────────────────────────────
+ref_model:
+  model:
+    name: qwen3
+    flavor: 32B
+    hf_assets_path: hf://${model}
+  training:
+    seq_len: ${trainer.training.seq_len}
+    dtype: bfloat16
+    gc_freq: 1
+  compile:
+    enable: ${compile}
+  parallelism:
+    data_parallel_replicate_degree: 1
+    data_parallel_shard_degree: 2
+    tensor_parallel_degree: 4
+    pipeline_parallel_degree: 1
+    context_parallel_degree: 1
+    expert_parallel_degree: 1
+  checkpoint:
+    enable: true
+    initial_load_path: hf://${model}
+    initial_load_in_hf: true
+
+# Resource layout for 4n8g (4 nodes × 8 GPUs = 32 GPUs)
+# launcher: slurm will submit separate jobs for these workers
+services:
+  generator:
+    procs: ${generator.engine_args.tensor_parallel_size}
+    num_replicas: 4
+    replicas_per_host: 2
+    hosts: 1
+    with_gpus: true
+    mesh_name: generator
+  ref_model:
+    procs: 8  # dp_shard(2) × tp(4)
+    num_replicas: 1
+    hosts: 1
+    with_gpus: true
+    mesh_name: ref_model
+  reward_actor:
+    procs: 1
+    num_replicas: 1
+    with_gpus: false
+    mesh_name: reward_actor
+
+actors:
+  trainer:
+    procs: 8
+    hosts: 1
+    with_gpus: true
+    mesh_name: trainer
+  dataset:
+    procs: 1
+    with_gpus: false
+    mesh_name: dataset
+  replay_buffer:
+    procs: 1
+    with_gpus: false
+    mesh_name: replay_buffer
+  compute_advantages:
+    procs: 1
+    with_gpus: false
+    mesh_name: compute_advantages

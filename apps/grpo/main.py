@@ -69,10 +69,21 @@ async def main(cfg: DictConfig):
     )
 
     # ---- Setup loss function ---- #
-    loss_fn = DAPOLoss()
+    # Select loss from config: explicit loss.name, or infer from ref_model (GRPO vs DAPO).
+    uses_ref_model = cfg.get("services", {}).get("ref_model") is not None
+    loss_cfg = cfg.get("loss") or {}
+    loss_name = (loss_cfg.get("name") or "").lower()
+    if loss_name == "grpo":
+        beta = float(loss_cfg.get("beta", 0.1))
+        loss_fn = GRPOLoss(beta=beta)
+    elif uses_ref_model:
+        # Config has ref_model but no explicit loss → use GRPO (ref_model implies GRPO).
+        beta = float(loss_cfg.get("beta", 0.1))
+        loss_fn = GRPOLoss(beta=beta)
+    else:
+        loss_fn = DAPOLoss()
 
     # Fail-fast: Check loss/ref_model compatibility before spawning actors
-    uses_ref_model = cfg.get("services", {}).get("ref_model") is not None
     if uses_ref_model and not isinstance(loss_fn, GRPOLoss):
         raise ValueError(
             f"ref_model is configured but {type(loss_fn).__name__} does not use ref_logprobs. "
@@ -139,11 +150,16 @@ async def main(cfg: DictConfig):
         strategy=ts.LocalRankStrategy(),
     )
     print("Torchstore successfully initialized with local rank strategy")
+    await generator.connect_torchstore.fanout()
+    print("TorchStore controller connected to generator workers")
 
     # ---- Core RL loops ---- #
-    async def continuous_rollouts():
+    async def continuous_rollouts(thread_id: int = 0):
         rollout_count = 0
+        tag = f"Rollout[{thread_id}]"
+        print(f"{tag}: fetching pad token...")
         pad_id = await dataloader.pad_token.call_one()
+        print(f"{tag}: pad_id={pad_id}, entering loop")
         while not shutdown_event.is_set():
             t = Tracer("main_perf/continuous_rollouts")
             t.start()
@@ -153,7 +169,14 @@ async def main(cfg: DictConfig):
                 return
 
             prompt, target = sample["request"], sample["target"]
-            responses: list[Completion] = await generator.generate.route(prompt)
+            print(f"{tag}: generating (rollout #{rollout_count})...")
+            try:
+                responses: list[Completion] = await generator.generate.route(prompt)
+            except Exception:
+                if shutdown_event.is_set():
+                    return  # Generator stopped during clean shutdown; not an error
+                raise
+            print(f"{tag}: generation done, got {len(responses)} responses")
             t.step("policy_generation")
 
             # Construct episodes and calculate rewards
@@ -330,8 +353,10 @@ async def main(cfg: DictConfig):
             else:
                 t.step("waiting_for_buffer")
 
+                print(f"Training step {training_step}: got batch, starting train_step...")
                 await trainer.train_step.call(batch)
                 training_step += 1
+                print(f"Training step {training_step} done")
                 t.step("train_step")
 
                 await trainer.push_weights.call(training_step)
@@ -363,7 +388,7 @@ async def main(cfg: DictConfig):
         f"Starting GRPO with {num_rollout_threads} rollout threads, {num_training_threads} training threads"
     )
     rollout_tasks = [
-        asyncio.create_task(continuous_rollouts()) for _ in range(num_rollout_threads)
+        asyncio.create_task(continuous_rollouts(thread_id=i)) for i in range(num_rollout_threads)
     ]
     training_task = asyncio.create_task(continuous_training())
 
