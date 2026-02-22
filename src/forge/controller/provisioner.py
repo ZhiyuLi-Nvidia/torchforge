@@ -250,6 +250,7 @@ class Provisioner:
 
         self._registered_actors: list["ForgeActor"] = []
         self._registered_services: list["ServiceInterface"] = []
+        self._host_mesh_cache: dict[str, HostMesh] = {}
 
     async def initialize(self):
         """Call this after creating the instance"""
@@ -270,6 +271,9 @@ class Provisioner:
             # for local jobs, return the local host
             return this_host()
 
+        if name in self._host_mesh_cache:
+            return self._host_mesh_cache[name]
+
         # _job_state contains all the HostMeshes that were allocated as attributes, accessible by their name
         try:
             host_mesh = getattr(self._job_state, name)
@@ -283,6 +287,7 @@ class Provisioner:
             )
             return this_host()
 
+        self._host_mesh_cache[name] = host_mesh
         return host_mesh
 
     async def get_proc_mesh(

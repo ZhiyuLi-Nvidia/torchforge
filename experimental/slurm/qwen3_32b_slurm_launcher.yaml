@@ -23,6 +23,8 @@ max_res_tokens: 2048
 model: "Qwen/Qwen3-32B"
 off_by_n: 0
 compile: true
+drop_low_variance: false  # used in dapo only, not used in grpo
+drop_truncated: true  # used in dapo only, not used in grpo
 
 # Provisioner: launcher: slurm
 # Coordinator (running on compute node) will submit SEPARATE jobs for workers
@@ -95,7 +97,7 @@ trainer:
     lr: 3.0e-7
     eps: 1e-8
   lr_scheduler:
-    warmup_steps: 2
+    warmup_steps: 20
   training:
     local_batch_size: ${local_batch_size}
     global_batch_size: ${global_batch_size}
@@ -115,12 +117,12 @@ trainer:
     expert_parallel_degree: 1
     disable_loss_parallel: true
   checkpoint:
-    enable: false
+    enable: true
     folder: results/grpo-qwen3-32b-4n8g
     initial_load_path: hf://${model}
     initial_load_in_hf: true
     last_save_in_hf: false
-    interval: 0
+    interval: 999999
     async_mode: "disabled"
   activation_checkpoint:
     mode: full

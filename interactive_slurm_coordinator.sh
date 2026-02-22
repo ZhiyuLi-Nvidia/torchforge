@@ -94,7 +94,7 @@ while True:
 "
 }
 
-GPU_KEEPER_LOG="${REPO_DIR}/gpu_keeper_$(date +%Y%m%d_%H%M%S).log"
+GPU_KEEPER_LOG="${PWD}/gpu_keeper_$(date +%Y%m%d_%H%M%S).log"
 (
     echo "[$(date)] GPU keeper watchdog started (PID $$)" >> "$GPU_KEEPER_LOG"
     restart_count=0
@@ -184,7 +184,3 @@ echo 'Step exited. Allocation \$SLURM_JOB_ID is still alive.'
 echo 'Drop into a new shell, or exit to release the allocation.'
 exec bash
 "
-
-# echo "================================================"
-# source /lustre/fs1/portfolios/coreai/users/zhiyul/secrets.sh
-# export HF_HOME=/lustre/fsw/portfolios/coreai/users/zhiyul/hf_cache

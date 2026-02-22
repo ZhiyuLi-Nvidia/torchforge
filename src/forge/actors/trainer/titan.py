@@ -45,7 +45,6 @@ from torchtitan.experiments.forge.job_config import ForgeJobConfig
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
-
 @dataclass
 class TitanTrainer(ForgeActor):
     """A generic trainer actor implementation built on top of TorchTitan.

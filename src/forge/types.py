@@ -72,6 +72,8 @@ class ServiceConfig:
         hosts (int | None, optional): Number of hosts to allocate for each replica.
             If this is set to None, it will use the local host.
             If this is set to a positive integer, it will run on a remote host.
+        replicas_per_host (int): Number of replicas to pack per host node.
+            When > 1, multiple replicas share the same node mesh.
         health_poll_rate (float, optional): Frequency (in seconds) to poll for health status.
         replica_max_concurrent_requests (int, optional): Maximum number of concurrent requests per replica.
         return_first_rank_result (bool, optional): Whether to auto-unwrap ValueMesh to the first rank's result.
@@ -81,6 +83,7 @@ class ServiceConfig:
     num_replicas: int
     with_gpus: bool = False
     hosts: int | None = None
+    replicas_per_host: int = 1
     health_poll_rate: float = 0.2
     replica_max_concurrent_requests: int = 10
     return_first_rank_result: bool = True

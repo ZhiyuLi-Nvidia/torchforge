@@ -131,6 +131,8 @@ async def main(cfg: DictConfig):
     group_size = cfg.group_size
     max_req_tokens = cfg.max_req_tokens
     max_res_tokens = cfg.max_res_tokens
+    drop_low_variance = cfg.get("drop_low_variance", True)
+    drop_truncated = cfg.get("drop_truncated", True)
 
     # Set max_steps to the configured value, or -1 if not specified or Null
     max_steps = cfg.trainer.training.steps or -1
@@ -255,10 +257,9 @@ async def main(cfg: DictConfig):
                     "episode/min_response_tokens", response_tokens, Reduce.MIN
                 )
 
-            # drop episodes if
-            # 1> reward std-dev is very small (including all 0s and all 1s)
-            # 2> any response was truncated (didn't end with EOS)
-            # TODO: change it to filter only truncated episodes instead of dropping entire group
+            # Optionally drop episodes based on config:
+            #   drop_low_variance: reward std-dev < 1e-3 (all same reward)
+            #   drop_truncated: any response hit max token limit
             rewards = [e.reward for e in episodes]
             rewards_std = torch.std(torch.tensor(rewards))
             is_low_variance = rewards_std < 1e-3
@@ -266,7 +267,7 @@ async def main(cfg: DictConfig):
                 1 for e in episodes if e.completion.stop_reason == "length"
             )
             is_truncated = num_truncated > 0
-            drop = is_low_variance or is_truncated
+            drop = (drop_low_variance and is_low_variance) or (drop_truncated and is_truncated)
 
             n = len(episodes)
             record_metric(
@@ -430,6 +431,8 @@ async def main(cfg: DictConfig):
             await asyncio.gather(*rollout_tasks, return_exceptions=True)
 
         training_task.cancel()
+        for t in keepalive_tasks:
+            t.cancel()
 
         await shutdown()
 

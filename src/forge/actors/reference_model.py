@@ -33,41 +33,6 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 
-def _patch_dcp_skip_missing_keys():
-    """Monkey-patch DCP's load planner to skip keys missing from the checkpoint.
-
-    This handles models with tied embeddings (e.g. Qwen3-32B where
-    ``tie_word_embeddings=True``) whose HF checkpoints omit ``lm_head.weight``.
-    The patched planner logs a warning and continues instead of raising.
-    """
-    import torch.distributed.checkpoint.default_planner as _dp
-
-    if getattr(_dp, "_patched_for_missing_keys", False):
-        return
-
-    _orig = _dp.create_default_local_load_plan
-
-    def _tolerant_create_default_local_load_plan(*args, **kwargs):
-        state_dict = args[0] if args else kwargs.get("state_dict", {})
-        metadata = args[1] if len(args) > 1 else kwargs.get("metadata")
-        missing = [
-            fqn for fqn in state_dict
-            if fqn not in metadata.state_dict_metadata
-        ]
-        stashed = {}
-        for fqn in missing:
-            logger.warning("Checkpoint missing key '%s' – skipping (tied weights?)", fqn)
-            stashed[fqn] = state_dict.pop(fqn)
-
-        plan = _orig(*args, **kwargs)
-
-        state_dict.update(stashed)
-        return plan
-
-    _dp.create_default_local_load_plan = _tolerant_create_default_local_load_plan
-    _dp._patched_for_missing_keys = True
-
-
 @dataclass
 class ReferenceModel(ForgeActor):
     """
@@ -155,27 +120,11 @@ class ReferenceModel(ForgeActor):
         engine_config.checkpoint.folder = (
             ""  # hardcode to empty to force load from initial_load_path
         )
-        _patch_dcp_skip_missing_keys()
         self.engine = ForgeEngine(engine_config)
         self.engine.checkpointer.load()
 
-        self._tie_lm_head_weights()
         self.model = self.engine.model_parts[0]  # No pipeline parallelism yet
         self.model.eval()
-
-    def _tie_lm_head_weights(self):
-        """Copy embedding weights into lm_head for models with tied embeddings.
-
-        After the DCP load skips missing ``lm_head.weight``, this ensures the
-        output projection uses the same weights as the input embedding.
-        """
-        for mp in self.engine.model_parts:
-            embed = getattr(mp, "tok_embeddings", None)
-            head = getattr(mp, "output", None) or getattr(mp, "lm_head", None)
-            if embed is not None and head is not None and hasattr(head, "weight"):
-                if hasattr(embed, "weight"):
-                    logger.info("Tying lm_head weight to embedding weight")
-                    head.weight = embed.weight
 
     @endpoint
     async def forward(

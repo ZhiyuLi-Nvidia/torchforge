@@ -89,7 +89,11 @@ class Generator(ForgeActor):
 
         if isinstance(self.engine_args, Mapping):
             self.engine_args = EngineArgs(**self.engine_args)
-        self.vllm_config = self.engine_args.create_engine_config(UsageContext.LLM_CLASS)
+        # Defer create_engine_config -- it validates TP size against local GPU
+        # count, which is wrong when the actor is constructed on a proc that
+        # hasn't received its CUDA_VISIBLE_DEVICES yet. The real config is
+        # created later by MonarchExecutor on the actual GPU workers.
+        self.vllm_config = None
 
         if isinstance(self.sampling_params, Mapping):
             self.sampling_params = SamplingParams.from_optional(**self.sampling_params)
@@ -212,6 +216,8 @@ class Generator(ForgeActor):
             worker_registry: WorkerRegistry ActorMesh for worker registration
             gpu_ids: List of allocated GPU IDs (e.g., ["0", "1"])
         """
+        if self.vllm_config is None:
+            self.vllm_config = self.engine_args.create_engine_config(UsageContext.LLM_CLASS)
         num_gpus = self.vllm_config.parallel_config.tensor_parallel_size
 
         logger.info(f"Setting up AsyncLLM with {num_gpus} GPUs, allocated: {gpu_ids}")
