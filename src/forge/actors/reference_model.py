@@ -61,6 +61,10 @@ class ReferenceModel(ForgeActor):
         comm (Comm): Communication backend configuration
         training (Training): Training-related settings (dtype, garbage
         collection, etc.)
+        micro_batch_size (int): Number of sequences to process per
+        forward pass. Reduces peak memory by avoiding materializing
+        the full [group_size, seq_len, vocab_size] logits tensor.
+        Default 1 (safest for large models).
     """
 
     # Refer to titan JobConfig for enabling more ForgeEngine configuration
@@ -72,6 +76,7 @@ class ReferenceModel(ForgeActor):
     training: Training = field(
         default_factory=Training
     )  # Needed in order to set attrs like dtype, garbage collection freq, etc.
+    micro_batch_size: int = 1
 
     # Populated in setup
     # TODO: Commented out since engine_config parsing extracts from class members
@@ -81,11 +86,13 @@ class ReferenceModel(ForgeActor):
         """Initializes config types and env variables."""
         super().__init__()
 
-        # Instantiate dict fields
+        # Instantiate dict fields (skip primitives like micro_batch_size)
         for f in fields(self):
             attr = getattr(self, f.name)
             if isinstance(attr, Mapping):
                 setattr(self, f.name, f.type(**attr))
+            elif isinstance(attr, (int, float, bool, str)):
+                continue
             elif not isinstance(attr, f.type):
                 raise TypeError(
                     f"{f.name} should be a {f.type} type or a dict like object"
@@ -113,9 +120,15 @@ class ReferenceModel(ForgeActor):
         }
         os.environ.update(env)
 
+    _NON_ENGINE_FIELDS = frozenset({"micro_batch_size"})
+
     @endpoint
     async def setup(self):
-        engine_config = {f.name: getattr(self, f.name) for f in fields(self)}
+        engine_config = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.name not in self._NON_ENGINE_FIELDS
+        }
         engine_config = ForgeJobConfig(**engine_config)
         engine_config.checkpoint.folder = (
             ""  # hardcode to empty to force load from initial_load_path
@@ -141,6 +154,12 @@ class ReferenceModel(ForgeActor):
 
             - When True: Returns log probabilities with shape [group_size, seq_len].
               Prompt positions will have logprobs = 0.
+
+        Micro-batching:
+            When micro_batch_size < group_size, the forward pass is chunked to avoid
+            materializing the full [group_size, seq_len, vocab_size] logits tensor.
+            For Qwen3-32B (vocab=151k), a single group_size=16 batch produces ~37 GiB
+            of fp32 logits per TP shard — chunking keeps peak memory bounded.
         """
         record_metric("reference_perf/forward/count_forward_passes", 1, Reduce.SUM)
 
@@ -148,39 +167,38 @@ class ReferenceModel(ForgeActor):
         t.start()
         self.engine.gc_handler.run(self.step)
 
-        model_parts = self.engine.model_parts
         parallel_dims = self.engine.parallel_dims
         input_ids = input_ids.to("cuda")
 
-        # optional_context_parallel_ctx = (
-        #     dist_utils.create_context_parallel_ctx(
-        #         cp_mesh=parallel_dims.world_mesh["cp"],
-        #         cp_buffers=[inputs, labels] + [m.freqs_cis for m in model_parts],
-        #         cp_seq_dims=[1, 1] + [0 for _ in model_parts],
-        #         cp_no_restore_buffers={inputs, labels},
-        #         cp_rotate_method=self.job_config.parallelism.context_parallel_rotate_method,
-        #     )
-        #     if parallel_dims.cp_enabled
-        #     else None
-        # )
-        optional_context_parallel_ctx = None
-        if self.engine.parallel_dims.pp_enabled:
+        if parallel_dims.pp_enabled:
             raise NotImplementedError("PP not implemented yet")
-        else:
-            # (jackkhuu) Not sure if either context are needed for inference here
-            with self.engine.train_context(optional_context_parallel_ctx):
-                with self.engine.maybe_enable_amp:
-                    with torch.inference_mode():
-                        logits = self.model(input_ids)
+
+        B = input_ids.shape[0]
+        mbs = min(self.micro_batch_size, B)
+        all_results = []
+
+        with self.engine.train_context(None):
+            with self.engine.maybe_enable_amp:
+                with torch.inference_mode():
+                    for start in range(0, B, mbs):
+                        chunk_ids = input_ids[start : start + mbs]
+                        logits = self.model(chunk_ids)
+
+                        if isinstance(logits, DTensor):
+                            logits = logits.full_tensor()
 
                         if return_logprobs:
-                            target_ids = create_shifted_targets(input_ids)
-                            logprobs, _ = self.compute_logprobs(logits, target_ids)
+                            target_ids = create_shifted_targets(chunk_ids)
+                            chunk_out, _ = self.compute_logprobs(
+                                logits, target_ids
+                            )
+                        else:
+                            chunk_out = logits
 
-        out = logprobs if return_logprobs else logits
+                        all_results.append(chunk_out)
+                        del logits
 
-        if isinstance(out, DTensor):
-            out = out.full_tensor()
+        out = torch.cat(all_results, dim=0) if len(all_results) > 1 else all_results[0]
 
         self.step += 1
         t.stop()

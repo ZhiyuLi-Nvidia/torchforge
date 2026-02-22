@@ -431,8 +431,6 @@ async def main(cfg: DictConfig):
             await asyncio.gather(*rollout_tasks, return_exceptions=True)
 
         training_task.cancel()
-        for t in keepalive_tasks:
-            t.cancel()
 
         await shutdown()
 

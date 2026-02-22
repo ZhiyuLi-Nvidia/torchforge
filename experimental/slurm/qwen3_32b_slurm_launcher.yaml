@@ -11,20 +11,20 @@
 # NeMo equivalences:
 #   num_generations_per_prompt: 32  → group_size
 #   train_micro_batch_size: 1      → local_batch_size
-#   train_global_batch_size: 512   → global_batch_size
-#   num_prompts_per_step: 64       → global_batch_size / group_size = 512 / 32 = 16 per optimizer step
+#   train_global_batch_size: 2048   → global_batch_size
+#   num_prompts_per_step: 64       → global_batch_size / group_size = 2048 / 32 = 64 per optimizer step
 #                                    (NeMo does 4 optimizer steps per collection of 64×32=2048 episodes)
 #   max_total_sequence_length: 4096 → max_req_tokens + max_res_tokens
 group_size: 32
 local_batch_size: 1
-global_batch_size: 512
+global_batch_size: 1024
 max_req_tokens: 2048
 max_res_tokens: 2048
 model: "Qwen/Qwen3-32B"
 off_by_n: 0
 compile: true
 drop_low_variance: false  # used in dapo only, not used in grpo
-drop_truncated: true  # used in dapo only, not used in grpo
+drop_truncated: false # used in dapo only, not used in grpo
 
 # Provisioner: launcher: slurm
 # Coordinator (running on compute node) will submit SEPARATE jobs for workers
@@ -56,7 +56,7 @@ metric_logging:
     entity: nvidia
     project: torchforge-dev-zhiyul
     group: grpo_interactive_zhiyul
-    name: qwen3_32b_slurm_approach3
+    name: qwen3_32b_benchmark
     logging_mode: global_reduce
     mode: online
   console:
@@ -128,12 +128,13 @@ trainer:
     mode: full
 
 replay_buffer:
-  batch_size: ${local_batch_size}
+  batch_size: 128  # global_batch_size / generator.num_of_replicas
   max_policy_age: ${off_by_n}
-  dp_size: 8
+  dp_size: 4
 
 # ── Reference model ────────────────────────────────────────────────────────────
 ref_model:
+  micro_batch_size: 1  # chunk group_size into micro-batches to avoid OOM on logits tensor
   model:
     name: qwen3
     flavor: 32B
@@ -146,8 +147,8 @@ ref_model:
     enable: ${compile}
   parallelism:
     data_parallel_replicate_degree: 1
-    data_parallel_shard_degree: 2
-    tensor_parallel_degree: 4
+    data_parallel_shard_degree: 4
+    tensor_parallel_degree: 2
     pipeline_parallel_degree: 1
     context_parallel_degree: 1
     expert_parallel_degree: 1

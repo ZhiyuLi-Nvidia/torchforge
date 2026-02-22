@@ -118,13 +118,19 @@ class TitanTrainer(ForgeActor):
         self.engine.checkpointer.load(step=self.step)
         self.engine.optimizers.zero_grad()
 
-    def forward_backward(self, batch: TrainBatch) -> Tensor:
+    def forward_backward(self, batch: TrainBatch, grad_accum_steps: int = 1) -> Tensor:
+        """Run forward and backward pass on a (micro-)batch.
+
+        Args:
+            batch: Training batch or micro-batch slice.
+            grad_accum_steps: Total number of gradient accumulation steps.
+                Loss is divided by this value before backward so that accumulated
+                gradients equal the full-batch gradient.
+        """
         model_parts = self.engine.model_parts
         parallel_dims = self.engine.parallel_dims
         optional_context_parallel_ctx = None
 
-        # Create shifted target_ids for next-token prediction
-        # target_ids[i] = input_ids[i+1], with loss_mask applied
         batch.loss_inputs["target_ids"] = create_shifted_targets(
             batch.model_inputs["tokens"], batch.loss_inputs.get("loss_mask")
         )
@@ -138,6 +144,8 @@ class TitanTrainer(ForgeActor):
                     logits = model_parts[0](**batch.model_inputs)
                     loss_output = self.loss(logits, **batch.loss_inputs)
                     loss = loss_output.loss
+                    if grad_accum_steps > 1:
+                        loss = loss / grad_accum_steps
 
                 # Record metrics from loss output
                 for metric in loss_output.metrics:
@@ -148,11 +156,23 @@ class TitanTrainer(ForgeActor):
                     )
                     record_metric(metric.key, value, metric.reduction, metric.timestamp)
 
-                # Free to before bwd to avoid peaking memory
                 del logits, loss_output.metrics
                 loss.backward()
         self._accumulated_microbatches += 1
         return loss
+
+    def _slice_batch(self, batch: TrainBatch, start: int, end: int) -> TrainBatch:
+        """Slice a TrainBatch along the batch dimension."""
+        return TrainBatch(
+            model_inputs={
+                k: v[start:end] if isinstance(v, Tensor) else v
+                for k, v in batch.model_inputs.items()
+            },
+            loss_inputs={
+                k: v[start:end] if isinstance(v, Tensor) else v
+                for k, v in batch.loss_inputs.items()
+            },
+        )
 
     @endpoint
     async def train_step(self, batches: list[TrainBatch]) -> float:
@@ -164,7 +184,27 @@ class TitanTrainer(ForgeActor):
         batch_to_device(batch.model_inputs, self.engine.device)
         batch_to_device(batch.loss_inputs, self.engine.device)
 
-        loss = self.forward_backward(batch)
+        B = batch.model_inputs["tokens"].shape[0]
+        mbs = self.training.local_batch_size
+        num_micro_batches = (B + mbs - 1) // mbs
+
+        if num_micro_batches > 1:
+            logger.info(
+                "Gradient accumulation: %d sequences, micro-batch %d, "
+                "%d accumulation steps",
+                B, mbs, num_micro_batches,
+            )
+            total_loss = torch.tensor(0.0, device=self.engine.device)
+            for start in range(0, B, mbs):
+                end = min(start + mbs, B)
+                micro_batch = self._slice_batch(batch, start, end)
+                loss = self.forward_backward(micro_batch, num_micro_batches)
+                total_loss = total_loss + loss.detach()
+                del micro_batch
+            loss = total_loss
+        else:
+            loss = self.forward_backward(batch)
+
         torch.distributed.all_reduce(loss)
 
         t.step("forward_backward")
@@ -179,7 +219,6 @@ class TitanTrainer(ForgeActor):
         self.step += 1
         t.step("optimizer_step")
 
-        # TODO: delete item() to avoid cpu-gpu sync
         loss = loss.detach().item()
         record_metric("rl_trainer/loss", loss, Reduce.MEAN)
 
